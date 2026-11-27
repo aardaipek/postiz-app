@@ -21,6 +21,7 @@ import { PostAttachmentsTool } from '@gitroom/nestjs-libraries/chat/tools/post.a
 import { DeletePostTool } from '@gitroom/nestjs-libraries/chat/tools/delete.post.tool';
 import { IntegrationAnalyticsTool } from '@gitroom/nestjs-libraries/chat/tools/integration.analytics.tool';
 import { PostAnalyticsTool } from '@gitroom/nestjs-libraries/chat/tools/post.analytics.tool';
+import { IntegrationContentAnalyticsTool } from '@gitroom/nestjs-libraries/chat/tools/integration.content.analytics.tool';
 import { UploadWidgetTool } from '@gitroom/nestjs-libraries/chat/tools/upload.widget.tool';
 import { UploadWidgetTicketTool } from '@gitroom/nestjs-libraries/chat/tools/upload.widget.ticket.tool';
 import { UploadWidgetStatusTool } from '@gitroom/nestjs-libraries/chat/tools/upload.widget.status.tool';
@@ -38,6 +39,7 @@ export const toolList = [
   DeletePostTool,
   IntegrationAnalyticsTool,
   PostAnalyticsTool,
+  IntegrationContentAnalyticsTool,
   GenerateVideoOptionsTool,
   VideoFunctionTool,
   GenerateVideoTool,

@@ -34,6 +34,11 @@ export interface IAuthenticator {
     postId: string,
     fromDate: number,
   ): Promise<AnalyticsData[]>;
+  contentAnalytics?(
+    id: string,
+    accessToken: string,
+    options: { limit: number; days?: number }
+  ): Promise<ContentAnalyticsItem[]>; // Per-content metrics of the latest posts on the platform, including ones published outside Postiz, newest first
   resolveReleaseId?(
     accessToken: string,
     releaseId: string,
@@ -71,6 +76,30 @@ export interface AnalyticsData {
   label: string;
   data: Array<{ total: string; date: string }>;
   percentageChange: number;
+}
+
+// One piece of content (video, reel, short...) as the platform reports it.
+// A metric the platform does not give stays undefined (never 0) and the
+// reason is listed in `unavailable`.
+export interface ContentAnalyticsItem {
+  id: string; // The id of the content on the platform
+  url?: string;
+  title?: string; // Title or caption, first 150 characters
+  publishedAt?: string; // ISO 8601 UTC
+  mediaType?: string; // VIDEO | REELS | SHORTS | IMAGE | CAROUSEL...
+  durationSec?: number;
+  metrics: {
+    views?: number;
+    reach?: number;
+    likes?: number;
+    comments?: number;
+    shares?: number;
+    saves?: number;
+    avgWatchTimeSec?: number;
+    avgViewPercentage?: number;
+    totalWatchTimeSec?: number;
+  };
+  unavailable?: string[]; // "<metric>: <reason>"
 }
 
 

@@ -1,6 +1,7 @@
 import {
   AnalyticsData,
   AuthTokenDetails,
+  ContentAnalyticsItem,
   PendingCheckResponse,
   PostDetails,
   PostResponse,
@@ -22,6 +23,105 @@ import { META_GRAPH_API_VERSION } from '@gitroom/nestjs-libraries/integrations/s
 import { Tool } from '@gitroom/nestjs-libraries/integrations/tool.decorator';
 import { DashboardFunction } from '@gitroom/nestjs-libraries/integrations/dashboard.function.decorator';
 import { hasExtension } from '@gitroom/helpers/utils/has.extension';
+import { chunk } from 'lodash';
+
+// A media of the /{ig-user-id}/media edge, with the fields requested by
+// contentAnalytics
+type InstagramListedMedia = {
+  id: string;
+  caption?: string;
+  media_type?: string; // IMAGE | VIDEO | CAROUSEL_ALBUM
+  media_product_type?: string; // FEED | REELS | STORY | AD
+  timestamp?: string;
+  permalink?: string;
+  like_count?: number;
+  comments_count?: number;
+};
+
+type InstagramInsight = { name: string; values?: { value: number }[] };
+
+// The media insights to ask for: the watch time metrics exist for reels only,
+// asking them for another media fails the request
+export const instagramContentMetrics = (mediaProductType?: string) => [
+  'views',
+  'reach',
+  'likes',
+  'comments',
+  'shares',
+  'saved',
+  ...(mediaProductType === 'REELS'
+    ? ['ig_reels_avg_watch_time', 'ig_reels_video_view_total_time']
+    : []),
+];
+
+// insights is the data of /{ig-media-id}/insights, or the error of that call:
+// the media is still returned with the fields of the media edge
+export const mapInstagramContentItem = (
+  media: InstagramListedMedia,
+  insights: InstagramInsight[] | Error
+): ContentAnalyticsItem => {
+  const values = Array.isArray(insights)
+    ? insights.reduce((acc, insight) => {
+        const value = insight.values?.[0]?.value;
+        if (typeof value === 'number') {
+          acc[insight.name] = value;
+        }
+        return acc;
+      }, {} as Record<string, number>)
+    : ({} as Record<string, number>);
+
+  // Watch time metrics are in milliseconds
+  const seconds = (ms?: number) =>
+    ms === undefined ? undefined : Math.round(ms / 100) / 10;
+
+  const reels = media.media_product_type === 'REELS';
+  const unavailable = [
+    'avgViewPercentage: Instagram provides no view percentage',
+    ...(reels
+      ? []
+      : [
+          'avgWatchTimeSec: Instagram provides watch time for reels only',
+          'totalWatchTimeSec: Instagram provides watch time for reels only',
+        ]),
+    ...(insights instanceof Error
+      ? [
+          'views',
+          'reach',
+          'shares',
+          'saves',
+          ...(reels ? ['avgWatchTimeSec', 'totalWatchTimeSec'] : []),
+        ].map(
+          (metric) =>
+            `${metric}: the insights request failed (${insights.message})`
+        )
+      : []),
+  ];
+
+  return {
+    id: media.id,
+    url: media.permalink,
+    title: media.caption?.slice(0, 150) || undefined,
+    publishedAt: media.timestamp
+      ? dayjs(media.timestamp).toISOString()
+      : undefined,
+    mediaType: reels
+      ? 'REELS'
+      : media.media_type === 'CAROUSEL_ALBUM'
+      ? 'CAROUSEL'
+      : media.media_type,
+    metrics: {
+      views: values.views,
+      reach: values.reach,
+      likes: values.likes ?? media.like_count,
+      comments: values.comments ?? media.comments_count,
+      shares: values.shares,
+      saves: values.saved,
+      avgWatchTimeSec: seconds(values.ig_reels_avg_watch_time),
+      totalWatchTimeSec: seconds(values.ig_reels_video_view_total_time),
+    },
+    unavailable,
+  };
+};
 
 @Rules(
   [
@@ -1574,6 +1674,54 @@ export class InstagramProvider
       duration: audio.duration_in_ms || 0,
       previewUrl: audio.download_url || '',
     }));
+  }
+
+  async contentAnalytics(
+    id: string,
+    token: string,
+    options: { limit: number; days?: number },
+    type = 'graph.facebook.com'
+  ): Promise<ContentAnalyticsItem[]> {
+    const [accessToken] = token.split('___');
+    const since = options.days
+      ? `&since=${dayjs().subtract(options.days, 'day').unix()}`
+      : '';
+
+    const media: InstagramListedMedia[] = [];
+    let url:
+      | string
+      | undefined = `https://${type}/${META_GRAPH_API_VERSION}/${id}/media?fields=id,caption,media_type,media_product_type,timestamp,permalink,like_count,comments_count&limit=${options.limit}${since}&access_token=${accessToken}`;
+
+    while (url && media.length < options.limit) {
+      const { data, paging } = await (await this.fetch(url)).json();
+      media.push(...(data || []));
+      url = paging?.next;
+    }
+
+    // One insights call per media, 5 at a time, a failed one keeps the media
+    const items: ContentAnalyticsItem[] = [];
+    for (const group of chunk(media.slice(0, options.limit), 5)) {
+      items.push(
+        ...(await Promise.all(
+          group.map(async (m) => {
+            try {
+              const { data } = await this.graphRequest(
+                `https://${type}/${META_GRAPH_API_VERSION}/${
+                  m.id
+                }/insights?metric=${instagramContentMetrics(
+                  m.media_product_type
+                ).join(',')}&access_token=${accessToken}`
+              );
+              return mapInstagramContentItem(m, data || []);
+            } catch (err) {
+              return mapInstagramContentItem(m, err as Error);
+            }
+          })
+        ))
+      );
+    }
+
+    return items;
   }
 
   async postAnalytics(

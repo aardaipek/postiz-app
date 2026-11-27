@@ -1,6 +1,7 @@
 import {
   AnalyticsData,
   AuthTokenDetails,
+  ContentAnalyticsItem,
   PendingCheckResponse,
   PostDetails,
   PostResponse,
@@ -28,6 +29,101 @@ import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/s
 import { setHeartbeatDetails } from '@gitroom/nestjs-libraries/temporal/temporal.heartbeat';
 import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
 import { DashboardFunction } from '@gitroom/nestjs-libraries/integrations/dashboard.function.decorator';
+
+// contentDetails.duration of the Data API, an ISO 8601 duration
+// (PT15M33S, P1DT2H...) to seconds
+export const parseYoutubeDuration = (iso?: string | null) => {
+  const match = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(
+    iso || ''
+  );
+  if (!match) {
+    return undefined;
+  }
+  const [, days, hours, minutes, seconds] = match.map((p) => Number(p || 0));
+  return days * 86400 + hours * 3600 + minutes * 60 + seconds;
+};
+
+type YoutubeListedVideo = {
+  id?: string | null;
+  snippet?: { title?: string | null; publishedAt?: string | null } | null;
+  contentDetails?: { duration?: string | null } | null;
+  statistics?: {
+    viewCount?: string | null;
+    likeCount?: string | null;
+    commentCount?: string | null;
+  } | null;
+};
+
+type YoutubeAnalyticsReport = {
+  columnHeaders?: { name?: string | null }[] | null;
+  rows?: any[][] | null;
+};
+
+// videos are the items of videos.list, report is the YouTube Analytics
+// report by video, reportError the reason it failed: views come from the
+// Data API, watch time from Analytics, which lags 24-72 hours behind
+export const mapYoutubeContentItems = (
+  videos: YoutubeListedVideo[],
+  report?: YoutubeAnalyticsReport,
+  reportError?: string
+): ContentAnalyticsItem[] => {
+  const watchTimeReason = reportError
+    ? `YouTube Analytics request failed (${reportError})`
+    : 'YouTube Analytics data lags 24-72h';
+
+  const columns = (report?.columnHeaders || []).map((c) => c.name);
+  const rows = (report?.rows || []).reduce((acc, row) => {
+    const values = columns.reduce((all, name, index) => {
+      all[name!] = row[index];
+      return all;
+    }, {} as Record<string, any>);
+    acc[values.video] = values;
+    return acc;
+  }, {} as Record<string, Record<string, any>>);
+
+  const count = (value?: string | null) =>
+    value === undefined || value === null ? undefined : Number(value);
+
+  return videos.map((video) => {
+    const durationSec = parseYoutubeDuration(video.contentDetails?.duration);
+    const row = rows[video.id!];
+    return {
+      id: video.id!,
+      url: `https://www.youtube.com/watch?v=${video.id}`,
+      title: video.snippet?.title?.slice(0, 150) || undefined,
+      publishedAt: video.snippet?.publishedAt
+        ? dayjs(video.snippet.publishedAt).toISOString()
+        : undefined,
+      // Shorts are up to 3 minutes long: the Data API does not tell a short
+      // apart, so the duration is used (the Analytics creatorContentType
+      // dimension is not requested to keep the report query simple)
+      mediaType:
+        durationSec !== undefined && durationSec <= 180 ? 'SHORTS' : 'VIDEO',
+      durationSec,
+      metrics: {
+        views: count(video.statistics?.viewCount),
+        likes: count(video.statistics?.likeCount),
+        comments: count(video.statistics?.commentCount),
+        avgWatchTimeSec: row?.averageViewDuration,
+        avgViewPercentage: row?.averageViewPercentage,
+        totalWatchTimeSec:
+          row?.estimatedMinutesWatched === undefined
+            ? undefined
+            : row.estimatedMinutesWatched * 60,
+      },
+      unavailable: [
+        'reach: YouTube provides no reach',
+        'shares: YouTube Data API provides no shares',
+        'saves: YouTube provides no saves',
+        ...(row
+          ? []
+          : ['avgWatchTimeSec', 'avgViewPercentage', 'totalWatchTimeSec'].map(
+              (metric) => `${metric}: ${watchTimeReason}`
+            )),
+      ],
+    };
+  });
+};
 
 const clientAndYoutube = () => {
   const client = new google.auth.OAuth2({
@@ -1039,6 +1135,106 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
       return acc;
     } catch (err) {
       return [];
+    }
+  }
+
+  async contentAnalytics(
+    id: string,
+    accessToken: string,
+    options: { limit: number; days?: number }
+  ): Promise<ContentAnalyticsItem[]> {
+    try {
+      const { client, youtube, youtubeAnalytics } = clientAndYoutube();
+      client.setCredentials({ access_token: accessToken });
+      const youtubeClient = youtube(client);
+
+      // The uploads playlist instead of search.list (1 quota unit, not 100)
+      const { data: channels } = await youtubeClient.channels.list({
+        part: ['contentDetails'],
+        mine: true,
+      });
+      const uploads =
+        channels.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
+      if (!uploads) {
+        return [];
+      }
+
+      const { data: playlist } = await youtubeClient.playlistItems.list({
+        part: ['contentDetails'],
+        playlistId: uploads,
+        maxResults: options.limit,
+      });
+
+      const since = options.days
+        ? dayjs().subtract(options.days, 'day')
+        : undefined;
+      const ids = (playlist.items || [])
+        .filter(
+          (p) =>
+            !since || dayjs(p.contentDetails?.videoPublishedAt).isAfter(since)
+        )
+        .map((p) => p.contentDetails?.videoId)
+        .filter((p): p is string => !!p);
+
+      if (!ids.length) {
+        return [];
+      }
+
+      const { data: videos } = await youtubeClient.videos.list({
+        part: ['statistics', 'snippet', 'contentDetails'],
+        id: ids,
+      });
+
+      // From the oldest video (or the period) to today
+      const startDate = (
+        since ||
+        (videos.items || []).reduce(
+          (oldest, p) =>
+            dayjs(p.snippet?.publishedAt).isBefore(oldest)
+              ? dayjs(p.snippet?.publishedAt)
+              : oldest,
+          dayjs()
+        )
+      ).format('YYYY-MM-DD');
+
+      let report: YoutubeAnalyticsReport | undefined;
+      let reportError: string | undefined;
+      try {
+        const { data } = await youtubeAnalytics(client).reports.query({
+          ids: 'channel==MINE',
+          startDate,
+          endDate: dayjs().format('YYYY-MM-DD'),
+          metrics:
+            'views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage',
+          dimensions: 'video',
+          filters: `video==${ids.join(',')}`,
+          sort: '-views',
+          maxResults: ids.length,
+        });
+        report = data;
+      } catch (err: any) {
+        // Watch time is optional, the videos are returned without it
+        if (err?.response?.status === 401) {
+          throw err;
+        }
+        reportError = err?.message || 'Unknown Error';
+        console.error(
+          'Error fetching YouTube content analytics report:',
+          reportError
+        );
+      }
+
+      return mapYoutubeContentItems(videos.items || [], report, reportError);
+    } catch (err: any) {
+      // Expired or revoked token, checkContentAnalytics refreshes it and retries once
+      if (err?.response?.status === 401) {
+        throw new RefreshToken(
+          this.identifier,
+          JSON.stringify(err.response.data || {}),
+          '{}'
+        );
+      }
+      throw err;
     }
   }
 

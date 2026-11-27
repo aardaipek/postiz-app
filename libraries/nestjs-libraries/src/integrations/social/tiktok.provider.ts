@@ -1,6 +1,7 @@
 import {
   AnalyticsData,
   AuthTokenDetails,
+  ContentAnalyticsItem,
   PendingCheckResponse,
   PostDetails,
   PostResponse,
@@ -24,6 +25,49 @@ import { createReadStream } from 'fs';
 import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import { Integration } from '@prisma/client';
 import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
+
+// A video of the Display API video/list endpoint, with the fields requested
+// by contentAnalytics
+type TikTokListedVideo = {
+  id: string;
+  title?: string;
+  video_description?: string;
+  create_time?: number;
+  duration?: number;
+  share_url?: string;
+  view_count?: number;
+  like_count?: number;
+  comment_count?: number;
+  share_count?: number;
+};
+
+export const mapTikTokContentItem = (
+  video: TikTokListedVideo
+): ContentAnalyticsItem => ({
+  id: String(video.id),
+  // share_url carries tracking params (the app's client key among them)
+  url: video.share_url?.split('?')[0],
+  title:
+    (video.title || video.video_description || '').slice(0, 150) || undefined,
+  publishedAt: video.create_time
+    ? dayjs.unix(video.create_time).toISOString()
+    : undefined,
+  mediaType: 'VIDEO',
+  durationSec: video.duration,
+  metrics: {
+    views: video.view_count,
+    likes: video.like_count,
+    comments: video.comment_count,
+    shares: video.share_count,
+  },
+  unavailable: [
+    'avgWatchTimeSec: TikTok Display API provides no watch time',
+    'avgViewPercentage: TikTok Display API provides no watch time',
+    'totalWatchTimeSec: TikTok Display API provides no watch time',
+    'reach: TikTok Display API provides no reach',
+    'saves: TikTok Display API provides no saves',
+  ],
+});
 
 @Rules(
   [
@@ -1173,6 +1217,55 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       console.error('Error fetching TikTok analytics:', err);
       return [];
     }
+  }
+
+  async contentAnalytics(
+    id: string,
+    accessToken: string,
+    options: { limit: number; days?: number }
+  ): Promise<ContentAnalyticsItem[]> {
+    const since = options.days
+      ? dayjs().subtract(options.days, 'day').unix()
+      : 0;
+    const videos: TikTokListedVideo[] = [];
+    let cursor: number | undefined;
+
+    // The list is sorted by create_time, newest first: stop at the limit,
+    // at the last page or at a page ending with a video older than the period
+    while (videos.length < options.limit) {
+      const { data } = await (
+        await this.fetch(
+          'https://open.tiktokapis.com/v2/video/list/?fields=id,title,video_description,create_time,duration,share_url,view_count,like_count,comment_count,share_count',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${accessToken}`,
+            },
+            body: JSON.stringify({
+              max_count: Math.min(20, options.limit - videos.length),
+              ...(cursor ? { cursor } : {}),
+            }),
+          }
+        )
+      ).json();
+
+      const page: TikTokListedVideo[] = data?.videos || [];
+      videos.push(...page.filter((v) => (v.create_time || 0) >= since));
+
+      if (
+        !data?.has_more ||
+        !data?.cursor ||
+        !page.length ||
+        (page[page.length - 1].create_time || 0) < since
+      ) {
+        break;
+      }
+
+      cursor = data.cursor;
+    }
+
+    return videos.slice(0, options.limit).map(mapTikTokContentItem);
   }
 
   async missing(

@@ -9,6 +9,7 @@ import { IntegrationRepository } from '@gitroom/nestjs-libraries/database/prisma
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import {
   AnalyticsData,
+  ContentAnalyticsItem,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { Integration, Organization } from '@prisma/client';
@@ -722,6 +723,99 @@ export class IntegrationService {
     }
 
     return [];
+  }
+
+  async checkContentAnalytics(
+    org: Organization,
+    integration: string,
+    limit: number,
+    days?: number,
+    forceRefresh = false
+  ): Promise<ContentAnalyticsItem[]> {
+    const getIntegration = await this.getIntegrationById(org.id, integration);
+
+    if (!getIntegration) {
+      throw new Error('Invalid integration');
+    }
+
+    if (getIntegration.type !== 'social') {
+      return [];
+    }
+
+    const integrationProvider = this._integrationManager.getSocialIntegration(
+      getIntegration.providerIdentifier
+    );
+
+    // A deleted channel, or a platform without content analytics, is neither
+    // refreshed nor called
+    if (getIntegration.deletedAt || !integrationProvider.contentAnalytics) {
+      return [];
+    }
+
+    if (
+      (dayjs(getIntegration?.tokenExpiration).isBefore(dayjs()) &&
+        !integrationProvider.noRefreshBeforeCall) ||
+      forceRefresh
+    ) {
+      const data = await this._refreshIntegrationService.refresh(
+        getIntegration
+      );
+      if (!data) {
+        return [];
+      }
+
+      const { accessToken } = data;
+
+      if (accessToken) {
+        getIntegration.token = accessToken;
+
+        if (integrationProvider.refreshWait) {
+          await timer(10000);
+        }
+      } else {
+        await this.disconnectChannel(org.id, getIntegration);
+        return [];
+      }
+    }
+
+    const cacheKey = `integration-content:${org.id}:${integration}:${limit}:${
+      days || ''
+    }`;
+    const getContentData = await ioRedis.get(cacheKey);
+    if (getContentData) {
+      return JSON.parse(getContentData);
+    }
+
+    try {
+      const loadContent = (
+        await integrationProvider.contentAnalytics(
+          getIntegration.internalId,
+          getIntegration.token,
+          { limit, days }
+        )
+      )
+        .sort((a, b) =>
+          (b.publishedAt || '').localeCompare(a.publishedAt || '')
+        )
+        .slice(0, limit);
+
+      // 15 minutes, the numbers of a new post change fast
+      await ioRedis.set(
+        cacheKey,
+        JSON.stringify(loadContent),
+        'EX',
+        !process.env.NODE_ENV || process.env.NODE_ENV === 'development'
+          ? 1
+          : 900
+      );
+      return loadContent;
+    } catch (e) {
+      // Retry once with a refreshed token
+      if (e instanceof RefreshToken && !forceRefresh) {
+        return this.checkContentAnalytics(org, integration, limit, days, true);
+      }
+      throw e;
+    }
   }
 
   customers(orgId: string) {

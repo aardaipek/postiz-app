@@ -290,6 +290,19 @@ export class InstagramStandaloneProvider
     );
   }
 
+  async contentAnalytics(
+    id: string,
+    accessToken: string,
+    options: { limit: number; days?: number }
+  ) {
+    return instagramProvider.contentAnalytics(
+      id,
+      accessToken,
+      options,
+      'graph.instagram.com'
+    );
+  }
+
   async postAnalytics(
     integrationId: string,
     accessToken: string,
